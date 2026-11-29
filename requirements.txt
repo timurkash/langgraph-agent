@@ -1,4 +1,6 @@
 langgraph
 langchain-ollama
 langchain-deepseek
+langgraph-checkpoint-sqlite   # память сессии в SQLite (checkpoints.db)
+ddgs                          # опциональный бэкенд поиска: SEARCH_PROVIDER=ddgs
 grandalf   # только для отрисовки схемы графа (graph.get_graph().print_ascii())
