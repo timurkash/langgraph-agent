@@ -2,4 +2,4 @@
 __pycache__/
 .env
 *.swp
-checkpoints.db
+checkpoints.*
