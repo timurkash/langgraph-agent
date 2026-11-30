@@ -148,31 +148,45 @@ def read_input(prompt: str) -> str:
         return input(prompt)
     except UnicodeDecodeError as exc:
         raw: bytes = exc.object
-        cutoff = max(exc.start, 1)
+        cutoff = exc.start  # валидный UTF-8-префикс заканчивается ровно здесь
         try:
-            head, text = raw[:cutoff], unicodedata.normalize("NFC", raw[cutoff:].decode("cp1251"))
+            text = unicodedata.normalize("NFC", raw[cutoff:].decode("cp1251"))
         except UnicodeDecodeError:
-            head, text = b"", unicodedata.normalize("NFC", raw.decode("cp1251"))
+            text = unicodedata.normalize("NFC", raw[cutoff:].decode("cp1251", "replace"))
             warnings.warn(
-                f"во вводе были посторонние байты — отброшены "
-                "(обычно они появляются, если печатать с включённым "
-                "выделением текста: вымеченный текст отправляется в stdin)",
+                f"во вводе были нечитаемые байты {raw[cutoff:exc.end]!r} — заменены на � "
+                "(обычно это мусор терминала, например при включённом выделении текста)",
                 RuntimeWarning,
                 stacklevel=1,
             )
         else:
             warnings.warn(
-                f"ввод пришёл не в UTF-8 (хвост {raw[cutoff:exc.start]!r} починен как cp1251 — "
-                "это фирменный опрос терминала)\n"
-                "           работаю с ним как с cp1251: если текст в чате выглядит абракадаброй,\n"
-                "           раз в сессии выполни:  stty -echoctl; export LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8",
+                f"ввод пришёл не в UTF-8: битые байты {raw[exc.start:exc.end]!r} "
+                f"на позиции {exc.start}, хвост {raw[cutoff:]!r} перекодирован из cp1251 "
+                f"→ {text!r}\n"
+                "           если текст дальше читается нормально — всё в порядке; если абракадабра,\n"
+                "           проверь кодировку (locale), раз в сессии можно выполнить:\n"
+                "           stty -echoctl; export LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8",
                 RuntimeWarning,
                 stacklevel=1,
             )
-        if text.startswith("\x1b"):
-            text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[OP].|\x1b.)", "", text, flags=re.S)
-        text = text.replace("РІР°", "ва")  # двойная перекодировка CP1251↔CP1252
-        return head.decode("utf-8") + text
+        head = raw[:cutoff]
+        line = head.decode("utf-8") + text
+        if "\x1b" in line:
+            # вырезаем управляющие последовательности терминала (они валидны
+            # в UTF-8, поэтому могут остаться и в префиксе):
+            # CSI (ESC[...), SS2/SS3 (ESC O/N + символ), ESC+символ (Alt-клавиши)
+            prev = None
+            while prev != line:
+                prev, line = line, re.sub(
+                    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[OP].|(?!\x1b).)",
+                    "",
+                    line,
+                    flags=re.S,
+                )
+            line = line.replace("\x1b", "")  # одиночный ESC в конце строки
+        line = line.replace("РІР°", "ва")  # двойная перекодировка CP1251↔CP1252
+        return line
 
 
 def main() -> None:
