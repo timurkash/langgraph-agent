@@ -9,8 +9,11 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
+import unicodedata
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -130,10 +133,53 @@ def run_turn(graph, config, user_text: str) -> None:
         payload = Command(resume=ask_approval(pending.value))
 
 
+def read_input(prompt: str) -> str:
+    """Читает строку так, чтобы битые/недошедшие байты не роняли чат.
+
+    *Недостающие* в конце байты другой кодировки (оборванная кириллица,
+    например 'ы' в CP1251) исправляются: декодируем как cp1251 и
+    нормализуем в NFC.
+    *Лишние* байты — служебные последовательности, которые подмешивает
+    терминал (вымеченный текст, отклик на запрос устройства): выкидываем их
+    и печатаем предупреждение вместо трейсбека.
+    EOF/прерывание пробрасываются выше.
+    """
+    try:
+        return input(prompt)
+    except UnicodeDecodeError as exc:
+        raw: bytes = exc.object
+        cutoff = max(exc.start, 1)
+        try:
+            head, text = raw[:cutoff], unicodedata.normalize("NFC", raw[cutoff:].decode("cp1251"))
+        except UnicodeDecodeError:
+            head, text = b"", unicodedata.normalize("NFC", raw.decode("cp1251"))
+            warnings.warn(
+                f"во вводе были посторонние байты — отброшены "
+                "(обычно они появляются, если печатать с включённым "
+                "выделением текста: вымеченный текст отправляется в stdin)",
+                RuntimeWarning,
+                stacklevel=1,
+            )
+        else:
+            warnings.warn(
+                f"ввод пришёл не в UTF-8 (хвост {raw[cutoff:exc.start]!r} починен как cp1251 — "
+                "это фирменный опрос терминала)\n"
+                "           работаю с ним как с cp1251: если текст в чате выглядит абракадаброй,\n"
+                "           раз в сессии выполни:  stty -echoctl; export LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8",
+                RuntimeWarning,
+                stacklevel=1,
+            )
+        if text.startswith("\x1b"):
+            text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[OP].|\x1b.)", "", text, flags=re.S)
+        text = text.replace("РІР°", "ва")  # двойная перекодировка CP1251↔CP1252
+        return head.decode("utf-8") + text
+
+
 def main() -> None:
     checkpointer = make_checkpointer()
     config = {"configurable": {"thread_id": THREAD_ID}}
     graph = build_graph(checkpointer=checkpointer)
+    checkpointer.setup()  # создаём таблицы, пока нет открытой транзакции
 
     print("=" * 60)
     print(f" LangGraph-агент · провайдер: {PROVIDER}")
@@ -143,10 +189,13 @@ def main() -> None:
 
     while True:
         try:
-            user = input("\nты> ").strip()
+            user = read_input("\nты> ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nпока!")
             break
+        except UnicodeError:  # крайний случай: ни UTF-8, ни cp1251
+            print("[ввод не распознан: пришли посторонние байты, строка пропущена]")
+            continue
         if not user:
             continue
         if user in ("/exit", "/quit"):
