@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import sys
+import time
 import unicodedata
 import warnings
 from pathlib import Path
@@ -79,12 +80,104 @@ def ask_approval(payload: dict) -> bool:
     return answer in {"да", "д", "y", "yes", "ok", "+"}
 
 
-def run_turn(graph, config, user_text: str) -> None:
+class TurnStats:
+    """Считает токены и время за один ход диалога (с учётом вызовов инструментов)."""
+
+    def __init__(self) -> None:
+        self.started = time.perf_counter()
+        self._step_start: float | None = None
+        self.model_calls = 0  # сколько раз модель ответила на этом ходу
+        self.steps: list[float] = []  # время каждого шага модели, сек
+        self.ttfb: float | None = None  # когда пришёл первый токен, сек от старта
+        self.tokens_in = 0
+        self.tokens_out = 0
+        self.tokens_cached = 0
+        # итоги за всю сессию
+        self.total_time = 0.0
+        self.turns = 0
+
+    def add_usage(self, message: Any) -> None:
+        usage = getattr(message, "usage_metadata", None) or {}
+        if not usage:
+            meta = getattr(message, "response_metadata", None) or {}
+            usage = meta.get("token_usage") or meta.get("usage") or {}
+        self.tokens_in += int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        self.tokens_out += int(
+            usage.get("output_tokens") or usage.get("completion_tokens") or 0
+        )
+        cached = usage.get("input_token_details") or {}
+        if isinstance(cached, dict):
+            self.tokens_cached += int(cached.get("cache_read") or 0)
+
+    def mark_token(self) -> None:
+        """Первый напечатанный токен — засекаем время до первого байта."""
+        if self.ttfb is None:
+            self.ttfb = time.perf_counter() - self.started
+
+    def absorb(self, other: TurnStats) -> None:
+        """Прибавить к счётчику сессии итоги одного хода."""
+        self.tokens_in += other.tokens_in
+        self.tokens_out += other.tokens_out
+        self.tokens_cached += other.tokens_cached
+        self.model_calls += other.model_calls
+        self.total_time += time.perf_counter() - other.started
+        self.turns += 1
+
+    def render_session(self) -> None:
+        if not self.turns:
+            return
+        parts = [f"{self.turns} ход(ов)"]
+        if self.tokens_in or self.tokens_out:
+            parts.append(
+                f"{self.tokens_in:,} вход + {self.tokens_out:,} выход".replace(",", " ")
+            )
+            if self.tokens_cached:
+                parts.append(f"{self.tokens_cached:,} из кэша".replace(",", " "))
+        parts.append(f"{self.total_time:.1f} с всего")
+        print(f"  ═ за сессию: {' · '.join(parts)}")
+
+    def start_step(self) -> None:
+        self._step_start = time.perf_counter()
+
+    def end_step(self) -> None:
+        """Зафиксировать время шага модели."""
+        if self._step_start is not None:
+            self.steps.append(time.perf_counter() - self._step_start)
+            self.model_calls += 1
+        self._step_start = None
+
+    def render(self) -> None:
+        total = time.perf_counter() - self.started
+        parts = [
+            f"{self.tokens_in:,} вход".replace(",", " "),
+            f"{self.tokens_out:,} выход".replace(",", " "),
+        ]
+        if self.tokens_cached:
+            parts.append(f"{self.tokens_cached:,} из кэша".replace(",", " "))
+        stats = f"  ─ токены: {' + '.join(parts)}"
+        if not self.tokens_in and not self.tokens_out:
+            stats += " (провайдер не сообщил)"
+        if self.ttfb is not None:
+            stats += f" · первый токен: {self.ttfb:.2f} с"
+        stats += f" · всего: {total:.1f} с"
+        if self.model_calls > 1:
+            times = " + ".join(f"{s:.1f}" for s in self.steps)
+            stats += f" · шагов модели: {self.model_calls} ({times} с)"
+        elif self.steps:
+            stats += f" · генерация: {self.steps[0]:.1f} с"
+        print(stats)
+
+
+def run_turn(
+    graph, config, user_text: str, session: TurnStats | None = None
+) -> None:
     """Один ход диалога: стримит токены, крутит граф, ждёт подтверждения."""
     payload: Any = {"messages": [("user", user_text)], "steps": 0}
+    stats = TurnStats()
     while True:
         pending = None
         streamed = False  # успели ли напечатать текст текущего ответа
+        stats.start_step()  # шаг модели начинается сразу после ввода
 
         for item in graph.stream(
             payload, config, stream_mode=["messages", "updates"]
@@ -98,6 +191,7 @@ def run_turn(graph, config, user_text: str) -> None:
                 if isinstance(msg, AIMessageChunk):
                     text = chunk_text(msg)
                     if text:
+                        stats.mark_token()
                         print(text, end="", flush=True)
                         streamed = True
 
@@ -113,6 +207,8 @@ def run_turn(graph, config, user_text: str) -> None:
                         if not messages:
                             continue
                         ai = messages[0]
+                        stats.end_step()  # модель закончила этот шаг
+                        stats.add_usage(ai)  # токены именно этого шага
                         had_stream, streamed = streamed, False
                         if had_stream:
                             print()
@@ -129,6 +225,9 @@ def run_turn(graph, config, user_text: str) -> None:
         if pending is None:
             if streamed:  # ответ обрывается без узла agent — закрываем строку
                 print()
+            stats.render()
+            if session is not None:
+                session.absorb(stats)
             return
         payload = Command(resume=ask_approval(pending.value))
 
@@ -197,15 +296,17 @@ def main() -> None:
 
     print("=" * 60)
     print(f" LangGraph-агент · провайдер: {PROVIDER}")
-    print(" /reset — очистить память, /exit — выход")
+    print(" /reset — очистить память, /exit — выход, /stats — расход за сессию")
     print(f" память: {DB_PATH.name} (переживает перезапуск)")
     print("=" * 60)
 
+    session = TurnStats()
     while True:
         try:
             user = read_input("\nты> ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nпока!")
+            session.render_session()
             break
         except UnicodeError:  # крайний случай: ни UTF-8, ни cp1251
             print("[ввод не распознан: пришли посторонние байты, строка пропущена]")
@@ -214,15 +315,19 @@ def main() -> None:
             continue
         if user in ("/exit", "/quit"):
             print("пока!")
+            session.render_session()
             break
         if user == "/reset":
             reset_thread(checkpointer.conn)
             print("[память сессии очищена]")
             continue
+        if user == "/stats":
+            session.render_session()
+            continue
 
         print("агент> ")
         try:
-            run_turn(graph, config, user)
+            run_turn(graph, config, user, session)
         except Exception as exc:  # noqa: BLE001
             print(f"[ошибка] {exc}")
 
